@@ -1,11 +1,15 @@
-// www/native-ble.js — Bridge BleClient → Web Bluetooth API
+// www/native-ble.js — v12.1 (requestLEScan corrigido + permissões)
 (function() {
-  if (!window.Capacitor || !window.Capacitor.isNativePlatform()) {
+  if (!window.Capacitor || !window.Capacitor.isNativePlatform || !window.Capacitor.isNativePlatform()) {
     console.log('[WONDER] Web mode');
     return;
   }
   const BleClient = window.Capacitor?.Plugins?.BluetoothLe;
-  if (!BleClient) { console.error('[WONDER] BleClient missing'); return; }
+  if (!BleClient) {
+    console.error('[WONDER] BleClient missing');
+    window.WonderBridgeError = 'Plugin BluetoothLe não encontrado no APK';
+    return;
+  }
 
   function toDataView(data) {
     if (!data) return new DataView(new ArrayBuffer(0));
@@ -22,8 +26,10 @@
 
   class NativeChar {
     constructor(deviceId, serviceUUID, charUUID, properties) {
-      this.deviceId = deviceId; this.serviceUUID = serviceUUID;
-      this.uuid = charUUID.toLowerCase(); this.properties = properties || {};
+      this.deviceId = deviceId;
+      this.serviceUUID = serviceUUID;
+      this.uuid = charUUID.toLowerCase();
+      this.properties = properties || {};
       this._listeners = {};
     }
     async readValue() { return await BleClient.read(this.deviceId, this.serviceUUID, this.uuid); }
@@ -36,8 +42,11 @@
       return this;
     }
     async stopNotifications() { await BleClient.stopNotifications(this.deviceId, this.serviceUUID, this.uuid); }
-    addEventListener(type, cb) { if (!this._listeners[type]) this._listeners[type] = []; this._listeners[type].push(cb); }
-    removeEventListener(type, cb) { if (!this._listeners[type]) return; this._listeners[type] = this._listeners[type].filter(x => x !== cb); }
+    addEventListener(t, cb) { if (!this._listeners[t]) this._listeners[t] = []; this._listeners[t].push(cb); }
+    removeEventListener(t, cb) {
+      if (!this._listeners[t]) return;
+      this._listeners[t] = this._listeners[t].filter(x => x !== cb);
+    }
     async getDescriptors() { return []; }
   }
 
@@ -52,8 +61,12 @@
   class NativeGatt {
     constructor(deviceId, device) { this.deviceId = deviceId; this.device = device; this.connected = false; }
     async connect() {
-      await BleClient.connect(this.deviceId, () => { this.connected = false; if (this.device._onDisconnect) this.device._onDisconnect(); });
-      this.connected = true; return this;
+      await BleClient.connect(this.deviceId, () => {
+        this.connected = false;
+        if (this.device._onDisconnect) this.device._onDisconnect();
+      });
+      this.connected = true;
+      return this;
     }
     async disconnect() { await BleClient.disconnect(this.deviceId); this.connected = false; }
     async getPrimaryServices() {
@@ -64,20 +77,36 @@
 
   class NativeDevice {
     constructor(info) {
-      this.id = info.deviceId; this.name = info.name || info.localName || null;
+      this.id = info.deviceId;
+      this.name = info.name || info.localName || null;
       let md = null;
       if (info.manufacturerData instanceof Map && info.manufacturerData.size > 0) {
-        const [cidStr, dataDv] = info.manufacturerData.entries().next().value;
-        const cidNum = typeof cidStr === 'string' ? (cidStr.startsWith('0x') ? parseInt(cidStr,16) : parseInt(cidStr,10)) : cidStr;
-        const rawData = fromDataView(dataDv);
-        const buf = new Uint8Array(2 + rawData.length);
+        const entry = info.manufacturerData.entries().next().value;
+        const cidStr = entry[0];
+        const dataDv = entry[1];
+        let cidNum = 0;
+        if (typeof cidStr === 'string') {
+          cidNum = cidStr.toLowerCase().startsWith('0x') ? parseInt(cidStr, 16) : parseInt(cidStr, 10);
+        } else if (typeof cidStr === 'number') {
+          cidNum = cidStr;
+        }
+        const raw = fromDataView(dataDv);
+        const buf = new Uint8Array(2 + raw.length);
         new DataView(buf.buffer).setUint16(0, cidNum, true);
-        buf.set(rawData, 2);
+        buf.set(raw, 2);
         md = buf.buffer;
       }
       let sd = new Map();
-      if (info.serviceData instanceof Map) for (const [k, v] of info.serviceData.entries()) sd.set(k.toLowerCase(), v);
-      this.advertisementData = { manufacturerData: md, serviceData: sd, serviceUuids: (info.uuids||[]).map(u => u.toLowerCase()), txPower: info.txPower, rssi: info.rssi };
+      if (info.serviceData instanceof Map) {
+        for (const [k, v] of info.serviceData.entries()) sd.set(String(k).toLowerCase(), v);
+      }
+      this.advertisementData = {
+        manufacturerData: md,
+        serviceData: sd,
+        serviceUuids: (info.uuids || []).map(u => u.toLowerCase()),
+        txPower: info.txPower,
+        rssi: info.rssi,
+      };
       this._gatt = new NativeGatt(this.id, this);
     }
     get gatt() { return this._gatt; }
@@ -85,27 +114,50 @@
   }
 
   const WonderBridge = {
-    isNative: true, _initialized: false, _discovered: new Map(),
-    async _ensureInit() { if (this._initialized) return; await BleClient.initialize({ androidNeverForLocation: true }); this._initialized = true; },
-    async passiveScan(ms = 5000, onProgress = null) {
+    isNative: true,
+    _initialized: false,
+    _discovered: new Map(),
+
+    async _ensureInit() {
+      if (this._initialized) return;
+      await BleClient.initialize({ androidNeverForLocation: true });
+      if (typeof BleClient.requestPermissions === 'function') {
+        try { await BleClient.requestPermissions(); } catch (e) { console.warn('requestPermissions:', e); }
+      }
+      this._initialized = true;
+    },
+
+    async passiveScan(ms = 8000, onProgress = null) {
       await this._ensureInit();
       this._discovered.clear();
-      await BleClient.startLEScan((result) => {
-        if (!result.device) return;
+      const callback = (result) => {
+        if (!result || !result.device) return;
         const id = result.device.deviceId;
+        if (!id) return;
         if (!this._discovered.has(id)) {
-          const info = { deviceId: id, name: result.localName || result.device.name || null, rssi: result.rssi, txPower: result.txPower, uuids: result.uuids || [], manufacturerData: result.manufacturerData, serviceData: result.serviceData };
+          const info = {
+            deviceId: id,
+            name: result.localName || result.device.name || null,
+            rssi: result.rssi,
+            txPower: result.txPower,
+            uuids: result.uuids || [],
+            manufacturerData: result.manufacturerData,
+            serviceData: result.serviceData,
+          };
           this._discovered.set(id, info);
           if (onProgress) onProgress(info);
         }
-      });
+      };
+      // CORREÇÃO: requestLEScan em vez de startLEScan
+      await BleClient.requestLEScan({ allowDuplicates: false }, callback);
       await new Promise(r => setTimeout(r, ms));
-      await BleClient.stopLEScan();
+      try { await BleClient.stopLEScan(); } catch (e) {}
       return Array.from(this._discovered.values());
     },
+
     wrapDevice(info) { return new NativeDevice(info); },
   };
 
   window.WonderBridge = WonderBridge;
-  console.log('[WONDER] WonderBridge ready');
+  console.log('[WONDER] WonderBridge ready (requestLEScan)');
 })();
